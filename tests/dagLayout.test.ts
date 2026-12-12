@@ -36,16 +36,25 @@ describe('DAG view layout', () => {
     expect(xml).toContain('id="e:root-&gt;d"')
   })
 
-  it('draws DDS goal_means: arrowhead on the purpose end, no meaning in fill, equal 24px margin', async () => {
+  it('assumes no meaning: no arrowheads by default, either end on request, equal 24px margin', async () => {
     const res = await layoutDag(fromDiagram(diagram))
-    const svg = toSvg(res)
-    expect(svg.match(/<polyline /g)).toHaveLength(8)
-    expect(svg.match(/marker-start="url\(#purpose\)"/g)).toHaveLength(8)
-    expect(svg).not.toMatch(/<rect x="\d[^>]*fill="(?!#fafafa)/)          // every box is unfilled (paper colour)
+    expect(toSvg(res)).not.toMatch(/marker-(start|end)=/)
+    expect(toSvg(res, { arrows: 'from' }).match(/marker-start="url\(#arrow\)"/g)).toHaveLength(8)
+    expect(toSvg(res, { arrows: 'to' }).match(/marker-end="url\(#arrow\)"/g)).toHaveLength(8)
+    expect(toDrawio(res).match(/startArrow=none;endArrow=none/g)).toHaveLength(8)
+    expect(toDrawio(res, { arrows: 'to' }).match(/endArrow=block;endFill=1/g)).toHaveLength(8)
     const b = bounds(res)
     const minX = Math.min(...res.nodes.map((n: any) => n.x), ...res.routes.flatMap((r: any) => r.points.map((q: any) => q.x)))
     expect(minX - b.x).toBe(24)
-    const xml = toDrawio(res)
-    expect(xml.match(/startArrow=block;startFill=1;endArrow=none/g)).toHaveLength(8)
+  })
+
+  it('offers the DDS look as the default and each box\'s own colours as the other look', async () => {
+    const res = await layoutDag(fromDiagram(diagram))
+    const looks = { a: { fill: '#ffe066', stroke: '#e67700', color: '#111111' } }
+    expect(toSvg(res)).not.toMatch(/<rect x="\d[^>]*fill="(?!#fafafa)/)            // 'dds': every box unfilled
+    expect(toSvg(res, { looks })).not.toContain('#ffe066')                          // looks are ignored under 'dds'
+    const own = toSvg(res, { look: 'source', looks })
+    expect(own).toContain('fill="#ffe066" stroke="#e67700"')
+    expect(toDrawio(res, { look: 'source', looks })).toContain('fillColor=#ffe066;strokeColor=#e67700')
   })
 })

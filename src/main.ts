@@ -10,7 +10,7 @@ import { collectDiagram } from './collect/fromMindMap'
 import { toDrawioXml } from './export/drawio'
 import { freeze, unfreeze } from './freeze'
 import { applyRelationships, readFirstSheet, withRelationships, type SmmTree } from './xmindLinks'
-import { sharedLinkLabel, unifiedLinkTheme } from './linkStyle'
+import { sharedLinkLabel, unifiedLinkTheme, type Arrows } from './linkStyle'
 import { layoutDag, fromDiagram } from './dag/layout.js'
 import { toSvg, toDrawio as dagToDrawio } from './dag/render.js'
 
@@ -32,6 +32,7 @@ await new Promise<void>(resolve => {
   check()
 })
 
+const TREE_LINE = { lineColor: '#549688', lineWidth: 1 }
 const mindMap = new MindMap({
   el: mapEl,
   layout: 'logicalStructure',
@@ -40,8 +41,8 @@ const mindMap = new MindMap({
   defaultInsertBelowSecondLevelNodeText: 'Subtopic',
   defaultGeneralizationText: 'Summary',
   enableAutoEnterTextEditWhenKeydown: true,
-  // cross links look exactly like tree lines (same colour and width, solid)
-  themeConfig: unifiedLinkTheme({ lineColor: '#549688', lineWidth: 1 }),
+  // cross links look exactly like tree lines (same colour and width, solid); no arrowheads until the user picks
+  themeConfig: unifiedLinkTheme(TREE_LINE),
   data: {
     data: { text: 'Central Topic' },
     children: [
@@ -145,18 +146,51 @@ const DAG_ELK = { 'elk.layered.thoroughness': '100', 'elk.layered.considerModelO
 const press = (group: HTMLElement, value: string): void =>
   group.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.value === value)))
 
+// What a line means is the user's to say, so these are choices, not rules: which end carries an arrowhead
+// (none by default) and which look the DAG view uses (the DDS look by default, for convenience).
+const arrowSwitch = document.getElementById('arrow-switch') as HTMLElement
+const lookSwitch = document.getElementById('look-switch') as HTMLElement
+let arrows: Arrows = 'none'
+let look: 'dds' | 'source' = 'dds'
+const renderOptions = (): Record<string, unknown> => {
+  const looks = Object.fromEntries(collectDiagram(mindMap).nodes.map(n => [n.id, { fill: n.fill === 'none' ? undefined : n.fill, stroke: n.stroke, color: n.color }]))
+  return { arrows, look, looks }
+}
+function drawDag(): void {
+  if (!dagResult) return
+  const fit = dagEl.querySelector('svg')?.style.width === '100%'
+  dagEl.innerHTML = toSvg(dagResult, renderOptions())
+  setZoom(fit ? 'fit' : 'actual')
+}
+arrowSwitch.addEventListener('click', e => {
+  const v = (e.target as HTMLElement).closest('button')?.dataset.value
+  if (v !== 'none' && v !== 'from' && v !== 'to') return
+  arrows = v
+  press(arrowSwitch, v)
+  document.body.classList.toggle('no-arrows', v === 'none')
+  ;(mindMap as any).setThemeConfig(unifiedLinkTheme(TREE_LINE, v))
+  drawDag()
+})
+lookSwitch.addEventListener('click', e => {
+  const v = (e.target as HTMLElement).closest('button')?.dataset.value
+  if (v !== 'dds' && v !== 'source') return
+  look = v
+  press(lookSwitch, v)
+  drawDag()
+})
+
 async function showView(view: 'tree' | 'dag'): Promise<void> {
   document.body.classList.toggle('dag', view === 'dag')
   press(viewSwitch, view)
-  zoomSwitch.hidden = view !== 'dag'
+  zoomSwitch.hidden = lookSwitch.hidden = view !== 'dag'
   if (view === 'tree') return
   dagEl.innerHTML = '<p class="dag-wait">배치 계산 중…</p>'
   dagResult = await layoutDag(fromDiagram(collectDiagram(mindMap)), { elkOptions: DAG_ELK })
   const m = dagResult.metrics
-  dagEl.innerHTML = toSvg(dagResult)
   ;(document.getElementById('dag-metrics') as HTMLElement).textContent =
     `열 ${m.columns} · 교차 ${m.crossings} · 꺾임 ${m.bends} · 상자를 지나는 선 ${m.boxHits.length}`
-  setZoom('actual')
+  dagEl.innerHTML = ''
+  drawDag()
 }
 // natural size keeps 12.5px labels (scroll to see the rest); fit shows everything at once
 function setZoom(zoom: 'actual' | 'fit'): void {
@@ -175,7 +209,7 @@ zoomSwitch.addEventListener('click', e => {
 })
 button('Export DAG .drawio', async () => {
   const res = dagResult ?? await layoutDag(fromDiagram(collectDiagram(mindMap)), { elkOptions: DAG_ELK })
-  download('map-dag.drawio', dagToDrawio(res, { name: 'dag' }), 'application/xml')
+  download('map-dag.drawio', dagToDrawio(res, { name: 'dag', ...renderOptions() }), 'application/xml')
 })
 
 // Exposed for manual and E2E verification.
