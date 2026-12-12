@@ -1,4 +1,6 @@
-// Reusable DAG layout (layout J-5, decided 2026-10-27): Sugiyama columns from elkjs, then our own rules.
+// DAG layout: Sugiyama columns from elkjs, then our own rules. This file is the single source, used by the
+// editor's DAG view (browser) and by tools/dag-layout/cli.mjs (Node). It moved here from
+// decision-labeling-studio/tools/dag-layout on 2026-12-12: auto layout is a feature of this editor.
 //
 // Input graph: { nodes: [{ id, label?, kind? }], edges: [{ from, to }] }
 //   `from` is drawn left of `to` (in the concept graph: purpose -> means).
@@ -15,9 +17,8 @@
 //     lowers bends (then crossings, then movement) with no box overlap and no line through a box.
 //  5. A pair with no other lines on either side (`from` has only this child, `to` has nothing else) is made
 //     horizontal when that costs no bend or crossing.
-// Ported from decision-labeling-studio/tools/dag-layout/layout.mjs (ELK engine only; the d3-dag engine and the
-// Lean/bound tools stay there). Keep the two in step when a layout rule changes.
 import ELK from 'elkjs/lib/elk.bundled.js';
+import * as D3 from 'd3-dag';
 
 
 export const DEFAULTS = {
@@ -30,6 +31,8 @@ export const DEFAULTS = {
   boxGap: 12,          // greedy: minimum vertical gap between boxes that share an x-range
   lineClearance: 4,    // a straightened line keeps this far from other boxes
   horizontalPairs: true,
+  engine: 'elk',       // 'elk' | 'd3dag': who orders each column and sets vertical positions (ELK always sets columns)
+  exactOrderMax: 60,   // d3dag: exact crossing minimisation (ILP) up to this many nodes, two-layer sweeps above
   elkOptions: {},      // extra elkjs layoutOptions, merged last
 };
 
@@ -135,6 +138,7 @@ export async function layoutDag(graph, options = {}) {
   const meta = Object.fromEntries(graph.nodes.map(n => [n.id, n]));
   let nodes = r.children.map(c => ({ id: c.id, label: meta[c.id].label ?? c.id, kind: meta[c.id].kind, x: c.x, y: c.y, w: c.width, h: c.height, layer: layer[c.id] }));
   let elkPts = Object.fromEntries(r.edges.map(e => { const s = e.sections[0]; return [e.id, (s.bendPoints ?? []).map(q => ({ ...q }))]; }));
+  if (o.engine === 'd3dag') ({ nodes, elkPts } = d3Stage(graph, o, nodes));
   const byId = Object.fromEntries(nodes.map(n => [n.id, n]));
   const edges = graph.edges.map(e => ({ id: `${e.from}->${e.to}`, from: e.from, to: e.to }));
   const out = {}, inn = {}; for (const id of ids) { out[id] = []; inn[id] = []; }
@@ -165,7 +169,7 @@ export async function layoutDag(graph, options = {}) {
   };
 
   let cur = {}, best = evaluate(cur);
-  if (!best) throw new Error(`ELK result already has an overlap or a line through a box (${evaluate.why})`);
+  if (!best) throw new Error(`${o.engine} result already has an overlap or a line through a box (${evaluate.why})`);
   const closure = (v, adj) => { const S = new Set([v]), st = [v]; while (st.length) for (const w of adj[st.pop()]) if (!S.has(w)) { S.add(w); st.push(w); } return S; };
   const groups = [...ids].flatMap(v => [new Set([v]), closure(v, out), closure(v, inn)]);
   const steps = [];
@@ -192,6 +196,47 @@ export async function layoutDag(graph, options = {}) {
   const fin = best.nodes.map(n => ({ ...n, y: n.y - top }));
   const routes = best.routes.map(rt => ({ ...rt, points: rt.points.map(q => ({ x: q.x, y: q.y - top })) }));
   return { nodes: fin, routes, metrics: { ...measure(fin, routes), steps, pairs } };
+}
+
+// d3-dag 1.2.2 on ELK's columns: exact crossing minimisation (decrossOpt) and network-simplex coordinates
+// (coordSimplex, Gansner et al. 1993 weights). d3-dag lays out top->bottom, so its x is our y. A line that skips
+// columns gets one point per skipped column edge, as ELK's bend points do.
+function d3Stage(graph, o, nodes) {
+  const layer = Object.fromEntries(nodes.map(n => [n.id, n.layer])), width = Object.fromEntries(nodes.map(n => [n.id, n.w]));
+  const g = D3.graphConnect().sourceId(e => e.from).targetId(e => e.to)(graph.edges.map(e => ({ ...e })));
+  if (g.nnodes() !== nodes.length) throw new Error('d3dag engine: every node needs at least one edge');
+  const layering = gg => { let mx = 0; for (const n of gg.nodes()) { n.y = layer[n.data]; mx = Math.max(mx, n.y); } return mx; };
+  const decross = nodes.length <= o.exactOrderMax ? D3.decrossOpt().check('slow') : D3.decrossTwoLayer();
+  D3.sugiyama().layering(layering).decross(decross).coord(D3.coordSimplex())
+    .nodeSize(n => [o.boxHeight, width[n.data]]).gap([o.nodeGap, o.layerGap])(g);
+  const cols = Math.max(...nodes.map(n => n.layer)) + 1, colW = Array(cols).fill(0);
+  for (const n of nodes) colW[n.layer] = Math.max(colW[n.layer], n.w);
+  const left = [20]; for (let k = 1; k < cols; k++) left[k] = left[k - 1] + colW[k - 1] + o.layerGap;
+  const centre = {}, layerAt = {}; for (const n of g.nodes()) { centre[n.data] = n.x; layerAt[n.y] = layer[n.data]; }
+  const toLayer = y => { let best, bd = Infinity; for (const [v, k] of Object.entries(layerAt)) if (Math.abs(v - y) < bd) { bd = Math.abs(v - y); best = k; } return best; };
+  const out = nodes.map(n => ({ ...n, x: left[n.layer], y: centre[n.id] - n.h / 2 + o.padding }));
+  const pts = {};
+  for (const l of g.links()) {
+    const from = l.source.data, to = l.target.data, back = layer[to] < layer[from];
+    const p = l.points.slice(1, -1).flatMap(([x, y]) => { const k = toLayer(y), yy = x + o.padding;
+      const q = [{ x: left[k], y: yy }, { x: left[k] + colW[k], y: yy }]; return back ? q.reverse() : q; });
+    // a box narrower than its column leaves (or, backwards, is entered) level with itself until the column edge,
+    // so the line does not cut through a wider neighbour in the same column
+    const lev = id => ({ x: left[layer[id]] + colW[layer[id]], y: centre[id] + o.padding });
+    if (!back && width[from] < colW[layer[from]]) p.unshift(lev(from));
+    if (back && width[to] < colW[layer[to]]) p.push(lev(to));
+    pts[`${from}->${to}`] = p;
+  }
+  return { nodes: out, elkPts: pts };
+}
+
+// adapter: decisions/studio/proofs/*.diagram.json (tree nodes with parentId + cross links)
+export function fromTreeDiagram(d) {
+  return {
+    nodes: d.nodes.map(n => ({ id: n.id, label: n.text, kind: !n.parentId ? 'root' : n.fill ? 'value' : undefined })),
+    edges: [...d.nodes.filter(n => n.parentId).map(n => ({ from: n.parentId, to: n.id })),
+            ...d.links.map(l => ({ from: l.target, to: l.source }))],
+  };
 }
 
 // adapter: the editor's Diagram snapshot (tree nodes with parentId + cross links). A cross link runs from its
